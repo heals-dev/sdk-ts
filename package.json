@@ -1,0 +1,42 @@
+{
+  "name": "@heals-dev/sdk",
+  "version": "0.1.0",
+  "description": "The heals probe for Node.js services: register remedies, report what goes wrong, and run signed treatments from the heals healer.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "homepage": "https://heals.dev",
+  "repository": "https://github.com/heals-dev/sdk-ts",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "packageManager": "pnpm@9.12.0",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "gen": "./gen.sh"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.17.0",
+    "@grpc/grpc-js": "1.14.7"
+  },
+  "devDependencies": {
+    "@bufbuild/protoc-gen-es": "2.17.0",
+    "@noble/post-quantum": "0.8.0",
+    "@types/node": "22.20.8",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}
