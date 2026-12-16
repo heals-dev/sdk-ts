@@ -190,6 +190,10 @@ probe.remedy(heals.smokeNoop());
 reversible, domain `OPS`, blast radius `PROCESS`), takes no params, and does
 nothing, nor does its undo.
 
+A full example is `examples/checkout`: it reports payment failures and
+registers `open_circuit`; `tools/dev/sdk-demo-ts.sh` in heals-dev/app runs it
+against a dev healer, which fixes it end to end.
+
 ## Known limits
 
 - **JavaScript can't stop a running function.** An overrunning remedy is
@@ -224,6 +228,7 @@ nothing, nor does its undo.
 | `tests/testdata/vectors.json` | The shared conformance vectors every heals probe must pass |
 | `tests/testdata/tls/` | Test-only certificates, P-384 and ML-DSA-87 (`tools/testcerts.sh`) |
 | `tests/healer.ts` | A fake healer over real gRPC, and a signer |
+| `examples/checkout` | A small service that heals a failing payment gateway (`node examples/checkout/main.ts` after `pnpm run build`, see its top) |
 
 The protocol is defined in heals-dev/app (`protocol/`); `tools/sync-sdks.sh`
 there copies the definition and the vectors into each SDK repository.
