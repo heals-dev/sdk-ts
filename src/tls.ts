@@ -13,6 +13,18 @@
  * other certificate from the same CA can pose as the healer. With a CRL file
  * a revoked certificate is refused too. Every file is read again for each
  * connection, so replacing one takes effect at the next.
+ *
+ * The CRL file holds one CRL in DER, or any number in PEM blocks; OpenSSL
+ * checks every certificate of the verified chain but the pinned CA against
+ * its issuer's CRL there, signed by that issuer and not past its next
+ * update, so a revoked intermediate CA is refused like a revoked healer
+ * certificate. It fails closed: a CRL that can't be read, and a certificate
+ * whose issuer has no CRL in the file (an intermediate too), refuse the
+ * healer.
+ *
+ * Every connection makes a full handshake: no TLS session is resumed (the
+ * link offers none), since a resumed handshake would skip the certificate
+ * and CRL checks.
  */
 
 import { lookup } from "node:dns/promises";
@@ -57,8 +69,10 @@ export function profileSupport(): { ok: true } | { ok: false; why: string } {
 export interface ClientTlsOptions {
   /** The URI SAN the healer's certificate must carry. */
   healerId?: string;
-  /** A CRL file (PEM) from the healer's CA; with it a revoked healer
-   * certificate is refused, and so is one whose CA has no CRL in the file. */
+  /** A CRL file from the healer's CA (one DER CRL, or PEM blocks: one per
+   * CA in the healer's chain); with it a revoked healer certificate, or
+   * intermediate CA, is refused, and so is one whose issuer has no CRL in
+   * the file. */
   crlFile?: string;
 }
 
@@ -97,13 +111,13 @@ export function clientTls(certFile: string, keyFile: string, caFile: string, opt
 }
 
 function secureContext(certFile: string, keyFile: string, caFile: string, crlFile?: string): SecureContext {
-  let files: { cert: Buffer; key: Buffer; ca: Buffer; crl?: Buffer };
+  let files: { cert: Buffer; key: Buffer; ca: Buffer; crl?: string[] };
   try {
     files = {
       cert: readFileSync(certFile),
       key: readFileSync(keyFile),
       ca: readFileSync(caFile),
-      ...(crlFile === undefined ? {} : { crl: readFileSync(crlFile) }),
+      ...(crlFile === undefined ? {} : { crl: crls(readFileSync(crlFile), crlFile) }),
     };
   } catch (err) {
     throw new HealsError(`heals: TLS files: ${err instanceof Error ? err.message : String(err)}`);
@@ -119,6 +133,27 @@ function secureContext(certFile: string, keyFile: string, caFile: string, crlFil
   } catch (err) {
     throw new HealsError(`heals: TLS context: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+const PEM_CRL = /-----BEGIN X509 CRL-----[\s\S]+?-----END X509 CRL-----/g;
+
+/**
+ * The CRLs in a CRL file as PEM, one string each: every X509 CRL block of a
+ * PEM file, or the one CRL of a DER file. Node's OpenSSL takes only the
+ * first CRL of a PEM string, so each goes on its own. Throws HealsError for
+ * a PEM file without a CRL block.
+ */
+export function crls(data: Buffer, path: string): string[] {
+  const text = data.toString("latin1");
+  if (text.trimStart().startsWith("-----")) {
+    const blocks = text.match(PEM_CRL);
+    if (blocks === null) {
+      throw new HealsError(`heals: TLS files: ${path}: no X509 CRL block`);
+    }
+    return blocks;
+  }
+  const b64 = data.toString("base64").replace(/.{1,64}/g, "$&\n");
+  return [`-----BEGIN X509 CRL-----\n${b64}-----END X509 CRL-----\n`];
 }
 
 /** The host name check, then the healer's identity as a URI SAN. */
