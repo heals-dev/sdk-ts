@@ -144,6 +144,20 @@ describe("session", () => {
     await waitUntil(() => s.healer.hellos.length >= 2, 5000, "a reconnect");
   });
 
+  it("takes at most 64 KiB of headers from the healer", async () => {
+    const small = await healer("ack");
+    small.healer.headerBytes = 32 << 10;
+    const [ok] = probeFor(small.addr);
+    await ok.start();
+    await ready(ok);
+    const big = await healer("ack");
+    big.healer.headerBytes = 100 << 10;
+    const [p] = probeFor(big.addr);
+    await p.start();
+    await waitUntil(() => big.healer.hellos.length >= 2, 5000, "a reconnect");
+    expect(p.status().state).not.toBe("ready");
+  });
+
   it("takes a healer silent for three heartbeats as gone", async () => {
     const s = await healer("deaf");
     const [p] = probeFor(s.addr);

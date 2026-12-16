@@ -22,10 +22,16 @@
  * With a 1.4 healer the link keeps each result until its ResultAck, and after
  * a reconnect sends every kept one again, oldest first and unchanged, right
  * after Welcome and before any batch. At most MAX_KEPT_RESULTS are kept, none
- * longer than KEPT_RESULT_AGE_MS; past either the oldest is given up: logged,
- * and rolled back here if it was never sent. With an older healer nothing is
- * kept: a result that could not go out on its own session is handed to
- * `undelivered` (the executor rolls an applied step back).
+ * longer than KEPT_RESULT_AGE_MS; past the count a kept refusal is given up
+ * first (a step past the in-flight bound is refused unchecked, so refusals
+ * can't push out a step that ran), then the oldest; past the age the oldest.
+ * One given up is logged, and rolled back here if it was never sent. With an
+ * older healer nothing is kept: a result that could not go out on its own
+ * session is handed to `undelivered` (the executor rolls an applied step
+ * back), and one sent but not yet confirmed when its session ends is logged
+ * as possibly undelivered: a send completes when the bytes are handed to the
+ * transport, and the healer's answer to a later heartbeat is what confirms it
+ * (it reads in order and answers every heartbeat).
  *
  * Each Hello carries 16 fresh random bytes; a Welcome whose session id doesn't
  * start with their hex and "." is not for this connection, and the link drops
@@ -35,7 +41,12 @@
  * a message that can't be sent within SEND_TIMEOUT_MS ends the session, and a
  * healer silent for IDLE_HEARTBEATS heartbeat intervals is taken as gone. A
  * session lasts at most MAX_SESSION_AGE_MS (less up to 10% jitter), so the
- * healer's certificate (and CRL) is checked again at least hourly.
+ * healer's certificate (and CRL) is checked again at least hourly: it ends
+ * once none of its steps runs and none of its results waits to go out or to
+ * be confirmed, and at the latest a tenth of the age later, whatever is in
+ * flight (a send the healer drags out too). The healer's headers and
+ * trailers may be at most MAX_HEADER_LIST_BYTES, and no service config is
+ * taken from DNS.
  */
 
 import { randomBytes } from "node:crypto";
@@ -80,6 +91,10 @@ export const WELCOME_TIMEOUT_MS = 10_000;
 export const SEND_TIMEOUT_MS = 30_000;
 /** The largest message the healer may send. */
 export const MAX_RECV_BYTES = 64 << 10;
+/** The most header bytes (headers and trailers, uncompressed) the healer may
+ * send on the stream: Node's HTTP/2 default (maxHeaderListSize), which
+ * grpc-js keeps; past it Node resets the stream, and the session ends. */
+export const MAX_HEADER_LIST_BYTES = 64 << 10;
 /** A signal larger than this once encoded is dropped and counted. */
 export const MAX_SIGNAL_BYTES = 64 << 10;
 /** The most a batch carries, encoded. */
@@ -102,6 +117,8 @@ export const MAX_SESSION_AGE_MS = 3600_000;
 export const MAX_KEPT_RESULTS = 16;
 /** How long a result is kept at most, since it was first kept (1.4). */
 export const KEPT_RESULT_AGE_MS = 600_000;
+/** Results sent but not yet confirmed (see Unconfirmed) kept per session. */
+export const MAX_UNCONFIRMED = 64;
 /** Room kept in a batch for its own fields and the ProbeMessage around it. */
 const BATCH_FRAMING = 32;
 
@@ -249,15 +266,42 @@ class Leftover {
   }
 }
 
+/** One session's treatment results that went out but may not have been
+ * read. The healer reads the stream in order and answers every heartbeat, so
+ * its k-th answer proves the k-th heartbeat, and everything sent before it,
+ * was read: a result is confirmed by the answer to the first heartbeat sent
+ * after it. At most MAX_UNCONFIRMED are kept; the oldest is forgotten. */
+export class Unconfirmed {
+  private beatsSent = 0;
+  private beatsAnswered = 0;
+  readonly results: [number, TreatmentResult][] = [];
+
+  sent(msg: ProbeMessage): void {
+    if (msg.body.case === "heartbeat") {
+      this.beatsSent++;
+    } else if (msg.body.case === "treatmentResult" && msg.body.value.outcome !== Outcome.REJECTED) {
+      if (this.results.length >= MAX_UNCONFIRMED) this.results.shift();
+      this.results.push([this.beatsSent + 1, msg.body.value]);
+    }
+  }
+
+  answered(): void {
+    this.beatsAnswered++;
+    while (this.results.length > 0 && this.results[0]![0] <= this.beatsAnswered) this.results.shift();
+  }
+}
+
 interface KeptResult {
   encoded: Uint8Array;
   since: number;
   sent: boolean;
+  /** a refusal: given up first past MAX_KEPT_RESULTS */
+  refusal: boolean;
 }
 
 /** Treatment results kept until the healer acknowledges them (1.4), oldest
  * first, by treatment_id and step_index. */
-class Results {
+export class Results {
   on = false;
   private kept = new Map<string, KeptResult>();
 
@@ -276,18 +320,31 @@ class Results {
   }
 
   /** Keeps result until its ack: whether it is kept, and what was given up
-   * for it. A second result for the same step leaves the first kept. */
+   * for it: past MAX_KEPT_RESULTS the oldest refusal, else the oldest. A
+   * second result for the same step leaves the first kept. */
   keep(result: TreatmentResult): [boolean, KeptResult[]] {
     if (!this.on) return [false, []];
     const gone = this.expired();
     const key = resultKey(result);
     if (!this.kept.has(key)) {
-      this.kept.set(key, { encoded: toBinary(TreatmentResultSchema, result), since: this.clock(), sent: false });
+      this.kept.set(key, {
+        encoded: toBinary(TreatmentResultSchema, result),
+        since: this.clock(),
+        sent: false,
+        refusal: result.outcome === Outcome.REJECTED,
+      });
     }
     while (this.kept.size > MAX_KEPT_RESULTS) {
-      const [oldest, k] = this.kept.entries().next().value!;
-      this.kept.delete(oldest);
-      gone.push(k);
+      let victim: [string, KeptResult] | undefined;
+      for (const entry of this.kept) {
+        if (entry[1].refusal) {
+          victim = entry;
+          break;
+        }
+      }
+      victim ??= this.kept.entries().next().value!;
+      this.kept.delete(victim[0]);
+      gone.push(victim[1]);
     }
     return [true, gone];
   }
@@ -337,6 +394,7 @@ interface Session {
   id: string;
   out: Outbound;
   leftover: Leftover;
+  unconfirmed: Unconfirmed;
   abort: AbortController;
   keeps: boolean;
 }
@@ -612,6 +670,7 @@ export class Link {
       id: welcome.sessionId,
       out: new Outbound(this.o.maxOutbound),
       leftover: new Leftover(),
+      unconfirmed: new Unconfirmed(),
       abort: new AbortController(),
       keeps: this.results.on,
     };
@@ -639,6 +698,17 @@ export class Link {
       await Promise.allSettled(tasks);
       // With a 1.4 healer results are kept until acknowledged and sent again
       // after the reconnect: nothing here is lost.
+      if (!session.keeps) {
+        // Sent but not confirmed: they may not have been read. Logged, not
+        // rolled back (the healer may have them).
+        for (const [, r] of session.unconfirmed.results) {
+          this.log.warn(
+            `heals: treatment result may not have reached the healer: its session ended before the healer ` +
+              `answered a later heartbeat: treatment ${quoted(r.treatmentId)} step ${r.stepIndex} ` +
+              `${Outcome[r.outcome]} undo_ref ${r.undoRef}`,
+          );
+        }
+      }
       const lost = session.keeps
         ? []
         : left.flatMap((m) => (m.body.case === "treatmentResult" ? [m.body.value] : []));
@@ -663,6 +733,7 @@ export class Link {
         }
         throw err;
       }
+      session.unconfirmed.sent(msg);
       if (msg.body.case === "treatmentResult") this.results.sent(msg.body.value);
     }
   }
@@ -684,7 +755,9 @@ export class Link {
       if (!answered && !this.counted()) {
         throw new SessionEnd("flooded", "flooded");
       }
-      if (body.case === "treatment") {
+      if (body.case === "heartbeat") {
+        session.unconfirmed.answered();
+      } else if (body.case === "treatment") {
         const envelope = body.value.envelope ?? create(SignedEnvelopeSchema);
         if (this.inFlight >= this.o.maxInFlight) {
           this.refused++;
@@ -725,13 +798,14 @@ export class Link {
   }
 
   /** Returns, ending the session, once it is maxSessionAgeMs old (less
-   * jitter) and none of its steps runs or results waits to go out, or at the
-   * latest sessionAgeGraceMs later. */
+   * jitter) and none of its steps runs, none of its results waits to go out
+   * and every result it sent is confirmed, or at the latest
+   * sessionAgeGraceMs later, whatever is in flight. */
   private async ageOut(session: Session): Promise<void> {
     const age = this.maxSessionAgeMs * (1 - Math.random() * 0.1);
     if (!(await sleep(age, session.abort.signal))) return;
     const giveUp = this.o.clock() + this.sessionAgeGraceMs;
-    while (session.leftover.running > 0 || session.out.resultsQueued()) {
+    while (session.leftover.running > 0 || session.out.resultsQueued() || session.unconfirmed.results.length > 0) {
       if (this.o.clock() >= giveUp) {
         this.log.warn("heals: session is past its age and its grace with work in flight; ending it");
         return;

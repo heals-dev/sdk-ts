@@ -93,6 +93,14 @@ type Body = NonNullable<MessageInitShape<typeof HealerMessageSchema>["body"]>;
  */
 export class FakeHealer {
   ackResults = true;
+  /** Bytes of header the healer sends before Welcome (none when 0). */
+  headerBytes = 0;
+  /** Answers heartbeats (unless deaf). */
+  answerBeats = true;
+  /** Ends each stream right after its Welcome. */
+  endAfterWelcome = false;
+  /** When each Hello came (Date.now()). */
+  readonly helloAt: number[] = [];
   readonly got = new Inbox<ProbeMessage>();
   readonly results = new Inbox<TreatmentResult>();
   readonly hellos: ProbeMessage[] = [];
@@ -121,12 +129,18 @@ export class FakeHealer {
     const send = (m: Body) => call.write(create(HealerMessageSchema, { body: m }));
     if (body.case === "hello") {
       this.hellos.push(msg);
+      this.helloAt.push(Date.now());
       if (this.mode === "refuse") {
         send({ case: "refusal", value: { reason: "nope", detail: "test" } });
         call.end();
         return;
       }
       if (this.mode === "mute") return;
+      if (this.headerBytes > 0) {
+        const md = new grpc.Metadata();
+        md.set("x-heals-test", "x".repeat(this.headerBytes));
+        call.sendMetadata(md);
+      }
       this.session = Buffer.from(body.value.probeNonce).toString("hex") + ".s-" + this.hellos.length;
       if (this.mode === "foreign") this.session = "00".repeat(16) + ".stolen";
       send({
@@ -138,6 +152,10 @@ export class FakeHealer {
           protocolVersion: this.mode === "old" ? "" : this.version,
         },
       });
+      if (this.endAfterWelcome) {
+        call.end();
+        return;
+      }
       if (this.mode === "large") {
         send({ case: "query", value: { queryId: "q", name: "x".repeat(100 << 10) } });
       }
@@ -150,9 +168,14 @@ export class FakeHealer {
       if (this.version >= "1.4" && this.mode !== "old" && this.ackResults) {
         send({ case: "resultAck", value: { treatmentId: body.value.treatmentId, stepIndex: body.value.stepIndex } });
       }
-    } else if (body.case === "heartbeat" && this.mode !== "deaf") {
+    } else if (body.case === "heartbeat" && this.mode !== "deaf" && this.answerBeats) {
       send({ case: "heartbeat", value: { ...(body.value.at ? { at: body.value.at } : {}) } });
     }
+  }
+
+  /** Ends the current stream. */
+  end(): void {
+    this.call?.end();
   }
 
   /** Sends msg on the current stream. */
