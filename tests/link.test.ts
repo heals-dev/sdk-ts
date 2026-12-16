@@ -175,9 +175,16 @@ describe("pending batches", () => {
     }
     await waitUntil(() => warnings.some((w) => w.includes(`no ack after ${MAX_BATCH_SENDS} sends for batch 1`)), 3000);
     expect(p.status().pending).toBe(0);
+    // Its signal is reported dropped in a later batch (one of its own, or b's).
     p.signal("crash", "b");
-    const next = await s.healer.got.next((m) => m.body.case === "signals" && m.body.value.signals.length > 0);
-    expect(next.body.case === "signals" && next.body.value.dropped).toBe(1n);
+    let dropped = 0n;
+    for (;;) {
+      const m = await s.healer.next("signals");
+      if (m.body.case !== "signals") continue;
+      dropped += m.body.value.dropped;
+      if (m.body.value.signals.some((x) => x.source === "b")) break;
+    }
+    expect(dropped).toBe(1n);
   });
 
   it("after a reconnect sends the oldest alone, and the rest once it is acknowledged", async () => {
