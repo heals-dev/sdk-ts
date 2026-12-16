@@ -151,6 +151,14 @@ describe("label", () => {
     expect(adm.label(envelope(c).payload)).toEqual(["tr-1", 0]);
   });
 
+  it(`reads at most ${adm.MAX_LABEL_FIELDS} fields of it`, () => {
+    // Fields 3, two bytes each, then the treatment id: past the bound it is not read.
+    const junk = (n: number) => Array.from({ length: n }, () => [0x18, 0x01]).flat();
+    const id = [0x0a, 0x02, 0x69, 0x64];
+    expect(adm.label(Uint8Array.from([...junk(adm.MAX_LABEL_FIELDS - 1), ...id]))).toEqual(["id", 0]);
+    expect(adm.label(Uint8Array.from([...junk(adm.MAX_LABEL_FIELDS), ...id]))).toEqual(["", 0]);
+  });
+
   it("gives nothing for a malformed payload", () => {
     expect(adm.label(Uint8Array.from([0x0a, 0x05, 0x61]))).toEqual(["", 0]);
     expect(adm.label(Uint8Array.from([0x0f]))).toEqual(["", 0]);

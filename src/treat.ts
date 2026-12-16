@@ -5,7 +5,10 @@
  * a running function: at its deadline the remedy's AbortSignal fires and the
  * step is reported FAILED with an undo_ref; if the remedy still completes,
  * its undo is kept under that ref (or rolled back here at once when that
- * result was undelivered, unless another step applied after it started). At
+ * result was undelivered, unless another step applied after it started). An
+ * apply that overran counts as a change whatever comes of it (what it did
+ * may stay), so no older step is rolled back here over it; once it fails or
+ * gives up at its AbortSignal it is no longer awaited. At
  * most `maxOverrunning` remedies may still be running past their deadline;
  * while that many are, further remedies fail without starting. A remedy's
  * `validate` runs within the same deadline. The kill switch has no lock to
@@ -421,6 +424,7 @@ export class Executor {
         ({ err, value } = await this.deadline(
           (ctx) => remedy.apply(params, ctx),
           (u) => void this.keepLate(ref, name, u),
+          (why) => void this.lateFailed(ref, name, why),
         ));
       } catch (failed) {
         err = failed instanceof Error ? failed.message : String(failed);
@@ -489,15 +493,28 @@ export class Executor {
     });
   }
 
+  /** A remedy reported FAILED for overrunning has failed after all (or
+   * stopped at its AbortSignal): nothing of it is awaited any more. Its
+   * overrun stays counted as a change. */
+  private lateFailed(ref: string, remedy: string, why: string): Promise<void> {
+    return this.locked(async () => {
+      if (this.late.delete(ref)) {
+        this.log.warn(`heals: remedy ${quoted(remedy)} failed after its deadline (${quoted(why)}); undo_ref ${ref} has nothing to undo`);
+      }
+    });
+  }
+
   /**
    * Runs fn within the deadline: {err} or {value}. With late, fn that
-   * overruns is OVERRAN and late gets its value if it still returns one;
-   * without, DEADLINE. Throws StartError when fn can't start because
-   * maxOverrunning remedies still run past their deadline.
+   * overruns is OVERRAN and late gets its value if it still returns one (or
+   * lateErr its error if it fails); without, DEADLINE. Throws StartError when
+   * fn can't start because maxOverrunning remedies still run past their
+   * deadline.
    */
   private async deadline<T>(
     fn: (ctx: RemedyContext) => T | Promise<T>,
     late?: (value: T) => void,
+    lateErr?: (why: string) => void,
   ): Promise<{ err?: string; value?: T }> {
     if (this.running >= this.maxOverrunning) {
       throw new StartError("earlier remedies still running past their deadline");
@@ -514,6 +531,7 @@ export class Executor {
       },
       (err: unknown) => {
         this.running--;
+        if (overran && lateErr !== undefined) lateErr(describe(err));
         return { err: describe(err) } as const;
       },
     );
