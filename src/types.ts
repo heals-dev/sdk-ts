@@ -86,9 +86,11 @@ export interface Signal {
   subject?: string;
   /** default "error" */
   severity?: Severity;
-  /** JSON-like, small, no secrets */
+  /** JSON-like, small, no secrets. NaN and ±Infinity go as the strings
+   * "NaN", "Infinity" and "-Infinity"; a Uint8Array as its base64. */
   data?: Record<string, unknown>;
-  /** default now */
+  /** Default now; an invalid Date, or one outside years 1 to 9999 (what a
+   * protobuf Timestamp holds), goes as now too. */
   at?: Date;
 }
 

@@ -91,6 +91,11 @@ const SEVERITIES: Record<Severity, PbSeverity> = {
  * object or list in it one more. Deeper data is refused (HealsError). */
 export const MAX_DATA_DEPTH = 16;
 
+/** What a protobuf Timestamp holds: 0001-01-01T00:00:00Z to
+ * 9999-12-31T23:59:59.999Z, in milliseconds since the epoch. */
+const MIN_TIME_MS = -62_135_596_800_000;
+const MAX_TIME_MS = 253_402_300_799_999;
+
 /** How the probe reaches the healer and what it allows. */
 export interface Config {
   /** the service's patient name */
@@ -150,6 +155,9 @@ export class Probe {
   constructor(config: Config) {
     if (!config.patient || !config.healer) {
       throw new HealsError("heals: Config.patient and Config.healer are required");
+    }
+    if (!config.patient.isWellFormed()) {
+      throw new HealsError("heals: Config.patient must be valid Unicode (no lone surrogates)");
     }
     if (config.patient.includes("\x1f")) {
       throw new HealsError("heals: Config.patient may not contain the byte 0x1F");
@@ -288,6 +296,9 @@ export class Probe {
     if (!Object.hasOwn(SEVERITIES, severity)) {
       throw new HealsError(`heals: unknown severity ${JSON.stringify(severity)}`);
     }
+    if (s.at !== undefined && !(s.at instanceof Date)) {
+      throw new HealsError("heals: a signal's at must be a Date");
+    }
     const budget = { left: MAX_SIGNAL_BYTES };
     let data: JsonObject;
     try {
@@ -300,13 +311,18 @@ export class Probe {
     // 0x1F joins the fingerprint's fields: in a source or subject it becomes U+FFFD.
     const source = clean(s.source, 200).replaceAll("\x1f", "�");
     const subject = clean(s.subject ?? "", 200).replaceAll("\x1f", "�");
-    const kind = clean(s.kind, 200).replaceAll("\x1f", "�");
+    // The whole kind makes the fingerprint, as in every heals probe; the
+    // type sent carries at most 200 characters of it.
+    const kind = clean(s.kind, s.kind.length).replaceAll("\x1f", "�");
+    // An unset time, an invalid Date, or one a Timestamp can't hold (outside
+    // years 1 to 9999: an epoch value gone wrong, say) goes as now: the healer
+    // can't use the signal, or the batch that carries it, otherwise.
     const atMs = s.at?.getTime();
-    const at = timestampFromMs(atMs !== undefined && Number.isFinite(atMs) ? atMs : Date.now());
+    const at = timestampFromMs(atMs !== undefined && atMs >= MIN_TIME_MS && atMs <= MAX_TIME_MS ? atMs : Date.now());
     return create(SignalSchema, {
       id: randomBytes(16).toString("hex"),
       source,
-      type: "heals.signal." + kind,
+      type: "heals.signal." + kind.slice(0, 200).toWellFormed(),
       subject,
       time: at,
       data,
@@ -334,6 +350,9 @@ export class Probe {
 function checkRemedy<U>(r: Remedy<U>): void {
   if (!r.name) {
     throw new HealsError("heals: a remedy needs a name");
+  }
+  if (typeof r.name !== "string" || !r.name.isWellFormed() || (typeof r.description === "string" && !r.description.isWellFormed())) {
+    throw new HealsError("heals: a remedy's name and description must be valid Unicode (no lone surrogates)");
   }
   const level = r.level ?? 0;
   if (!Number.isInteger(level) || level < 0 || level > 4) {
@@ -372,6 +391,11 @@ function cleanValue(value: unknown, depth: number, budget: { left: number }): Js
     if (!Number.isFinite(value)) return value > 0 ? "Infinity" : "-Infinity";
     spend(budget, 2);
     return value;
+  }
+  if (value instanceof Uint8Array) {
+    // Sent as its base64, as protobuf's JSON gives bytes: spent before it is made.
+    spend(budget, 4 * Math.ceil(value.length / 3));
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("base64");
   }
   if (typeof value === "boolean" || value === null) {
     spend(budget, 2);
