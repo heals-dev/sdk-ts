@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Weekly, so a new advisory against a dependency fails CI even without a push.
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Node 22.20.0 or later: its OpenSSL (3.5+) has the ML-KEM-1024 TLS
+        # groups and ML-DSA-87 the probe needs (see .nvmrc).
+        include:
+          - node: "22.24.0"
+            sha256: d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+    steps:
+      # Actions are pinned to full commit SHAs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Node from nodejs.org, pinned by its SHA-256 (SHASUMS256.txt of the
+      # release), rather than a setup action.
+      - name: Node ${{ matrix.node }}
+        env:
+          NODE_VERSION: ${{ matrix.node }}
+          NODE_SHA256: ${{ matrix.sha256 }}
+        run: |
+          set -euo pipefail
+          tarball="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          curl -fsSLo "$RUNNER_TEMP/$tarball" "https://nodejs.org/dist/v${NODE_VERSION}/$tarball"
+          echo "${NODE_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/node"
+          tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP/node" --strip-components=1
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+      # pnpm at the version package.json names (packageManager), through the
+      # corepack Node ships.
+      - name: pnpm
+        run: |
+          corepack enable
+          pnpm --version
+      - run: tools/ci.sh
