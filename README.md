@@ -85,12 +85,20 @@ the healer would.
   (`clientTls(..., { healerId })` names another), so no other certificate
   from the same CA can pose as the healer. Nothing is sent before that check.
   With `clientTls(..., { crlFile })` a healer certificate its CA has revoked
-  is refused, and so is one whose CA has no CRL in the file: it fails closed.
-  The check is OpenSSL's, through Node's `crl` option; chains with
-  intermediate CAs are not tested here. The
-  certificate, key, CA and CRL files are read again for every connection, and
-  a session lasts at most an hour (less up to 10% jitter) before it
-  reconnects, so a revocation or a replaced file takes effect within the hour.
+  is refused. The file holds one CRL in DER, or any number in PEM blocks;
+  every certificate of the chain but your CA is checked against its issuer's
+  CRL there (signed by that issuer, not past its next update), so an
+  intermediate CA revoked by the CA above it is refused too. It fails closed:
+  a CRL that can't be read, and a certificate whose issuer has no CRL in the
+  file (an intermediate's too: give each CA of the chain's CRL), refuse the
+  healer. The check is OpenSSL's, through Node's `crl` option. No TLS
+  session is ever resumed, so every connection checks the certificate and
+  CRL again. The certificate, key, CA and CRL files are read again for every
+  connection, and a session lasts at most an hour (less up to 10% jitter)
+  before it reconnects, so a revocation or a replaced file takes effect
+  within the hour. The session ends at the first moment past its age that
+  none of its steps runs and every result it sent is confirmed (see below),
+  and at the latest six minutes later whatever is in flight.
 - **Plaintext only on loopback.** Without `credentials` the healer must be a
   `127.0.0.0/8` or `::1` address, or a name whose every address is one of
   those (the probe then dials that address); anything else makes `start()`
@@ -99,7 +107,8 @@ the healer would.
   bytes, and the probe drops a Welcome whose session id doesn't start with
   their hex: a step signed for one connection never runs on another.
   Connecting (TCP and TLS) and the Welcome each have a 10 s deadline, a
-  message from the healer may be at most 64 KiB, the healer may send at most
+  message from the healer may be at most 64 KiB, and its headers and trailers
+  64 KiB too (no service config is taken from DNS), the healer may send at most
   1000 messages a minute, counted across reconnects (the first ack after each
   of the probe's own sends isn't counted), and a message that can't be sent
   within 30 s ends the session. A healer silent for three heartbeat intervals
@@ -120,12 +129,14 @@ the healer would.
   booleans and null, nesting at most 16 levels; anything else (a function, a
   Date, a class instance, a bigint) makes `signal()` and `report()` throw
   `HealsError`. `undefined` members are left out. NaN and the infinities go
-  as "NaN", "Infinity" and "-Infinity". Strings are made valid UTF-8 (a lone
+  as "NaN", "Infinity" and "-Infinity", and a `Uint8Array` as its base64. Strings are made valid UTF-8 (a lone
   surrogate becomes U+FFFD), NUL becomes U+FFFD, and text is bounded (1000
   characters a value, 200 a key, source and subject). 0x1F in a kind,
   source or subject becomes U+FFFD, since it separates the fingerprint's
   fields; a patient with it is refused. A signal over 64 KiB encoded is
-  dropped and counted.
+  dropped and counted; data, kind, source and subject surely over it are
+  dropped before they are converted. A signal's `at` outside years 1 to 9999
+  (what a protobuf Timestamp holds), or an invalid Date, goes as now.
 - **Treatments are checked here first**, in the order every heals probe uses:
   a valid signature from a pinned healer key (ML-DSA-87 or ECDSA P-384;
   Ed25519 only if you add it to `allowedAlgorithms`), this patient, not
@@ -147,12 +158,15 @@ the healer would.
   on. With a 1.4 healer each result is kept until its `ResultAck` and sent
   again, unchanged and oldest first, right after the next Welcome and before
   any batch; a result that finishes while the link is down goes out on the
-  next session. At most 16 are kept, none longer than 10 minutes; one given
-  up that was never sent is rolled back here. With an older healer a result
-  that could not go out on its own session is rolled back here, when its
-  remedy can be undone and the kill switch is off. Several are rolled back
-  newest first, and none once another step has applied or been rolled back
-  after it.
+  next session. At most 16 are kept, none longer than 10 minutes; past 16 a
+  kept refusal is given up first, then the oldest; one given up that was
+  never sent is rolled back here. With an older healer a result that could
+  not go out on its own session is rolled back here, when its remedy can be
+  undone and the kill switch is off; one that was sent but not yet confirmed
+  when its session ended (the healer answers every heartbeat and reads in
+  order, so its answer to a later heartbeat confirms it) is logged as
+  possibly undelivered. Several are rolled back newest first, and none once
+  another step has applied, overrun or been rolled back after it.
 - **A remedy runs with a deadline** (`remedyTimeoutMs`, 10 s). It gets an
   `AbortSignal` that fires at the deadline. A remedy that throws or overruns
   is reported FAILED; one that overruns carries an undo_ref, and if it still
@@ -185,9 +199,6 @@ nothing, nor does its undo.
 - **No HTTP/2 frame budget.** The Python SDK also counts the healer's
   HTTP/2 frames and SETTINGS; @grpc/grpc-js has no hook for that, so this SDK
   bounds messages (count and size) only.
-- **Results sent to a pre-1.4 healer are not tracked after the send.** The
-  Python SDK confirms them by the healer's heartbeat answers; here a result
-  whose send completed is taken as delivered.
 - **The negotiated group can't be read back.** Node reports nothing for
   ML-KEM groups (`getEphemeralKeyInfo()` is empty); the probe offers no
   other group, and the tests check that a healer offering only classical
